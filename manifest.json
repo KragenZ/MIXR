@@ -1,0 +1,25 @@
+[
+  {
+    "name": "MIXR",
+    "description": "Spicetify extension for Spotify's native transition engine with a stacked-cover overlay and Camelot/BPM playlist ordering.",
+    "main": "mixr.js",
+    "readme": "README.md",
+    "authors": [
+      {
+        "name": "KragenZ",
+        "url": "https://github.com/KragenZ/MIXR"
+      }
+    ],
+    "tags": [
+      "mixr",
+      "dj",
+      "beatmatching",
+      "crossfade",
+      "camelot",
+      "harmonic",
+      "bpm",
+      "playlist",
+      "headless"
+    ]
+  }
+]

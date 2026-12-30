@@ -1,0 +1,13 @@
+# Local reference directories
+_ref-automix/
+_ref-reorder/
+_ref-*/
+
+# OS / temp / env files
+.DS_Store
+Thumbs.db
+*.bak
+*.tmp
+*.log
+.env
+.env.*
