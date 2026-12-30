@@ -1,10 +1,200 @@
 // NAME: MIXR
-// DESCRIPTION: Headless-first live transition mixer and harmonic playlist optimizer for Spotify.
-//              Uses Spotify's native two-stream overlap engine with half-time/double-time BPM detection
-//              and Camelot wheel + two-wave energy-arc playlist optimization.
+// DESCRIPTION: Spicetify extension for Spotify's native transition engine with a stacked-cover overlay and Camelot/BPM playlist ordering.
 // VERSION: 1.0.0
 
-(function mixr() {
+(function () {
+  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
+  // ---------------------------------------------------------------- BPM analysis (direct + half/double-time)
+
+  function analyzeBpmPair(bpmA, bpmB, maxPct = 8) {
+    if (!(bpmA > 20 && bpmB > 20)) return null;
+    const candidates = [
+      { relation: "direct", scale: 1, target: bpmA },
+      { relation: "double", scale: 2, target: bpmA * 2 },
+      { relation: "half", scale: 0.5, target: bpmA * 0.5 },
+    ];
+    let best = null;
+    for (const c of candidates) {
+      const pct = (bpmB / c.target - 1) * 100;
+      const absPct = Math.abs(pct);
+      const gap = c.relation === "half" ? Math.abs(bpmB * 2 - bpmA) : Math.abs(bpmB - c.target);
+      if (!best || absPct < Math.abs(best.pct)) {
+        best = { gap, pct, relation: c.relation, scale: c.scale, compatible: absPct <= maxPct };
+      }
+    }
+    return best;
+  }
+
+  // ---------------------------------------------------------------- Camelot & harmonic sequence optimizer
+
+  const Core = (() => {
+    function camelot(key, mode) {
+      if (key == null || key < 0 || key > 11 || mode == null) return null;
+      const root = mode === 1 ? key : (key + 3) % 12;
+      return { n: (((7 * root) % 12) + 7) % 12 + 1, l: mode === 1 ? "B" : "A" };
+    }
+    const parseCamelot = (s) => {
+      const m = /^(\d{1,2})([AB])$/.exec(s || "");
+      return m && +m[1] >= 1 && +m[1] <= 12 ? { n: +m[1], l: m[2] } : null;
+    };
+    const camStr = (c) => (c ? `${c.n}${c.l}` : "?");
+
+    function keyCost(a, b) {
+      if (!a && !b) return 1.0;
+      if (!a || !b) return 0.5;
+      const d = Math.min((a.n - b.n + 12) % 12, (b.n - a.n + 12) % 12);
+      if (d === 0) return a.l === b.l ? 0 : 0.1;
+      if (d === 1 && a.l === b.l) return 0.1;
+      if (d === 1) return 0.4;
+      if ((b.n - a.n + 12) % 12 === 2 && a.l === b.l) return 0.35;
+      return 2.0;
+    }
+    const offWheel = (a, b) => !!a && !!b && keyCost(a, b) >= 2;
+
+    const baseTitle = (t) => t.title.toLowerCase().replace(/\s*[-(\[].*$/, "").trim();
+    const mainArtist = (t) => (t.artists[0] || "").toLowerCase();
+    const target = (x) => 0.15 + 0.7 * x + 0.15 * Math.sin(x * 4 * Math.PI - Math.PI / 2);
+
+    function energyRank(tracks) {
+      const idx = tracks
+        .map((t, i) => [t.energy, i])
+        .filter(([v]) => v != null)
+        .sort((p, q) => p[0] - q[0]);
+      const r = new Array(tracks.length).fill(0.5);
+      idx.forEach(([, i], k) => (r[i] = idx.length > 1 ? k / (idx.length - 1) : 0.5));
+      return r;
+    }
+
+    async function order(tracks, { steps = 300000, yieldEvery = 20000 } = {}) {
+      const n = tracks.length;
+      if (n < 3) return tracks.map((_, i) => i);
+      const E = energyRank(tracks);
+      const o = tracks.map((_, i) => i).sort((p, q) => E[p] - E[q]);
+      const local = (i) => {
+        const t = tracks[o[i]];
+        let c = 1.5 * Math.abs(E[o[i]] - target(i / (n - 1)));
+        if (i) {
+          const p = tracks[o[i - 1]];
+          c += keyCost(p.cam, t.cam);
+          if (p.bpm && t.bpm) {
+            const m = analyzeBpmPair(p.bpm, t.bpm);
+            if (m) {
+              c += 0.15 * Math.max(0, m.gap - 2);
+              if (m.relation !== "direct") c += 0.25;
+            }
+          }
+          if (baseTitle(p) === baseTitle(t)) c += 1.5;
+          else if (mainArtist(p) === mainArtist(t)) c += 0.5;
+        }
+        return c;
+      };
+      let seed = 1;
+      const rnd = () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646;
+      for (let s = 0; s < steps; s++) {
+        if (yieldEvery && s % yieldEvery === 0) await new Promise((r) => setTimeout(r, 0));
+        const temp = Math.pow(0.003, s / steps);
+        const i = Math.floor(rnd() * n);
+        const j = Math.floor(rnd() * n);
+        if (i === j) continue;
+        const idx = [...new Set([i, i + 1, j, j + 1].filter((k) => k < n))];
+        const before = idx.reduce((a, k) => a + local(k), 0);
+        [o[i], o[j]] = [o[j], o[i]];
+        const d = idx.reduce((a, k) => a + local(k), 0) - before;
+        if (d > 0 && rnd() > Math.exp(-d / temp)) [o[i], o[j]] = [o[j], o[i]];
+      }
+      return o;
+    }
+
+    function check(tracks, o) {
+      let off = 0;
+      let twins = 0;
+      let halfDoubleMatches = 0;
+      for (let i = 1; i < o.length; i++) {
+        const a = tracks[o[i - 1]];
+        const b = tracks[o[i]];
+        if (offWheel(a.cam, b.cam)) off++;
+        if (baseTitle(a) === baseTitle(b)) twins++;
+        if (a.bpm && b.bpm) {
+          const m = analyzeBpmPair(a.bpm, b.bpm);
+          if (m && m.relation !== "direct" && m.compatible) halfDoubleMatches++;
+        }
+      }
+      const complete = o.length === tracks.length && new Set(o).size === tracks.length;
+      return { off, twins, halfDoubleMatches, complete };
+    }
+
+    function scoreOrder(tracks, o) {
+      const n = o.length;
+      if (n < 2) return { score: 100, avgCost: 0 };
+      const E = energyRank(tracks);
+      let total = 0;
+      for (let i = 0; i < n; i++) {
+        const t = tracks[o[i]];
+        let c = 1.5 * Math.abs(E[o[i]] - target(i / (n - 1)));
+        if (i) {
+          const p = tracks[o[i - 1]];
+          c += keyCost(p.cam, t.cam);
+          if (p.bpm && t.bpm) {
+            const m = analyzeBpmPair(p.bpm, t.bpm);
+            if (m) {
+              c += 0.15 * Math.max(0, m.gap - 2);
+              if (m.relation !== "direct") c += 0.25;
+            }
+          }
+          if (baseTitle(p) === baseTitle(t)) c += 1.5;
+          else if (mainArtist(p) === mainArtist(t)) c += 0.5;
+        }
+        total += c;
+      }
+      const avgCost = total / n;
+      const score = Math.round(clamp(100 * Math.exp(-avgCost / 2.2), 0, 100));
+      return { score, avgCost: Math.round(avgCost * 100) / 100 };
+    }
+
+    function estimateMixedDurationMs(tracks, o) {
+      const DEFAULT_TRACK_MS = 210000;
+      let rawMs = 0;
+      let savedMs = 0;
+      for (let i = 0; i < o.length; i++) {
+        const cur = tracks[o[i]];
+        const dur = cur.durationMs > 0 ? cur.durationMs : DEFAULT_TRACK_MS;
+        rawMs += dur;
+        if (i > 0) {
+          const prev = tracks[o[i - 1]];
+          const kCost = keyCost(prev.cam, cur.cam);
+          const bpmInfo = prev.bpm && cur.bpm ? analyzeBpmPair(prev.bpm, cur.bpm) : null;
+          let overlapEst = 4500;
+          if (kCost <= 0.4 && (!bpmInfo || bpmInfo.gap <= 6)) overlapEst = 10000;
+          else if (kCost <= 1.0 && (!bpmInfo || bpmInfo.gap <= 14)) overlapEst = 6500;
+          savedMs += Math.min(overlapEst, Math.round(dur * 0.25));
+        }
+      }
+      return { rawMs, mixedMs: Math.max(0, rawMs - savedMs), savedMs };
+    }
+
+    return {
+      camelot,
+      parseCamelot,
+      camStr,
+      keyCost,
+      offWheel,
+      energyRank,
+      target,
+      order,
+      check,
+      scoreOrder,
+      estimateMixedDurationMs,
+      analyzeBpmPair,
+    };
+  })();
+
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = { analyzeBpmPair, Core };
+  }
+  if (typeof window === "undefined") return;
+
+  (function mixr() {
   if (window.MIXR || window.__mixr) return;
 
   const S = window.Spicetify;
@@ -179,7 +369,6 @@
 
   // ---------------------------------------------------------------- helpers
 
-  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
   const fmt = (ms) => {
     const s = Math.max(0, Math.round(ms / 1000));
     return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
@@ -212,27 +401,6 @@
       log("worker clock unavailable, falling back to setInterval", e);
     }
     setInterval(fn, ms);
-  }
-
-  // ---------------------------------------------------------------- BPM analysis (direct + half/double-time)
-
-  function analyzeBpmPair(bpmA, bpmB, maxPct = 8) {
-    if (!(bpmA > 20 && bpmB > 20)) return null;
-    const candidates = [
-      { relation: "direct", scale: 1, target: bpmA },
-      { relation: "double", scale: 2, target: bpmA * 2 },
-      { relation: "half", scale: 0.5, target: bpmA * 0.5 },
-    ];
-    let best = null;
-    for (const c of candidates) {
-      const pct = (bpmB / c.target - 1) * 100;
-      const absPct = Math.abs(pct);
-      const gap = c.relation === "half" ? Math.abs(bpmB * 2 - bpmA) : Math.abs(bpmB - c.target);
-      if (!best || absPct < Math.abs(best.pct)) {
-        best = { gap, pct, relation: c.relation, scale: c.scale, compatible: absPct <= maxPct };
-      }
-    }
-    return best;
   }
 
   // ---------------------------------------------------------------- settings & persistence (mixr:*)
@@ -384,169 +552,6 @@
     }
     return out;
   }
-
-  // ---------------------------------------------------------------- Camelot & harmonic sequence optimizer
-
-  const Core = (() => {
-    function camelot(key, mode) {
-      if (key == null || key < 0 || mode == null) return null;
-      const root = mode === 1 ? key : (key + 3) % 12;
-      return { n: (((7 * root) % 12) + 7) % 12 + 1, l: mode === 1 ? "B" : "A" };
-    }
-    const parseCamelot = (s) => {
-      const m = /^(\d{1,2})([AB])$/.exec(s || "");
-      return m && +m[1] >= 1 && +m[1] <= 12 ? { n: +m[1], l: m[2] } : null;
-    };
-    const camStr = (c) => (c ? `${c.n}${c.l}` : "?");
-
-    function keyCost(a, b) {
-      if (!a && !b) return 1.0;
-      if (!a || !b) return 0.5;
-      const d = Math.min((a.n - b.n + 12) % 12, (b.n - a.n + 12) % 12);
-      if (d === 0) return a.l === b.l ? 0 : 0.1;
-      if (d === 1 && a.l === b.l) return 0.1;
-      if (d === 1) return 0.4;
-      if ((b.n - a.n + 12) % 12 === 2 && a.l === b.l) return 0.35;
-      return 2.0;
-    }
-    const offWheel = (a, b) => !!a && !!b && keyCost(a, b) >= 2;
-
-    const baseTitle = (t) => t.title.toLowerCase().replace(/\s*[-(\[].*$/, "").trim();
-    const mainArtist = (t) => (t.artists[0] || "").toLowerCase();
-    const target = (x) => 0.15 + 0.7 * x + 0.15 * Math.sin(x * 4 * Math.PI - Math.PI / 2);
-
-    function energyRank(tracks) {
-      const idx = tracks
-        .map((t, i) => [t.energy, i])
-        .filter(([v]) => v != null)
-        .sort((p, q) => p[0] - q[0]);
-      const r = new Array(tracks.length).fill(0.5);
-      idx.forEach(([, i], k) => (r[i] = idx.length > 1 ? k / (idx.length - 1) : 0.5));
-      return r;
-    }
-
-    async function order(tracks, { steps = 300000, yieldEvery = 20000 } = {}) {
-      const n = tracks.length;
-      if (n < 3) return tracks.map((_, i) => i);
-      const E = energyRank(tracks);
-      const o = tracks.map((_, i) => i).sort((p, q) => E[p] - E[q]);
-      const local = (i) => {
-        const t = tracks[o[i]];
-        let c = 1.5 * Math.abs(E[o[i]] - target(i / (n - 1)));
-        if (i) {
-          const p = tracks[o[i - 1]];
-          c += keyCost(p.cam, t.cam);
-          if (p.bpm && t.bpm) {
-            const m = analyzeBpmPair(p.bpm, t.bpm);
-            if (m) {
-              c += 0.15 * Math.max(0, m.gap - 2);
-              if (m.relation !== "direct") c += 0.25;
-            }
-          }
-          if (baseTitle(p) === baseTitle(t)) c += 1.5;
-          else if (mainArtist(p) === mainArtist(t)) c += 0.5;
-        }
-        return c;
-      };
-      let seed = 1;
-      const rnd = () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646;
-      for (let s = 0; s < steps; s++) {
-        if (yieldEvery && s % yieldEvery === 0) await new Promise((r) => setTimeout(r, 0));
-        const temp = Math.pow(0.003, s / steps);
-        const i = Math.floor(rnd() * n);
-        const j = Math.floor(rnd() * n);
-        if (i === j) continue;
-        const idx = [...new Set([i, i + 1, j, j + 1].filter((k) => k < n))];
-        const before = idx.reduce((a, k) => a + local(k), 0);
-        [o[i], o[j]] = [o[j], o[i]];
-        const d = idx.reduce((a, k) => a + local(k), 0) - before;
-        if (d > 0 && rnd() > Math.exp(-d / temp)) [o[i], o[j]] = [o[j], o[i]];
-      }
-      return o;
-    }
-
-    function check(tracks, o) {
-      let off = 0;
-      let twins = 0;
-      let halfDoubleMatches = 0;
-      for (let i = 1; i < o.length; i++) {
-        const a = tracks[o[i - 1]];
-        const b = tracks[o[i]];
-        if (offWheel(a.cam, b.cam)) off++;
-        if (baseTitle(a) === baseTitle(b)) twins++;
-        if (a.bpm && b.bpm) {
-          const m = analyzeBpmPair(a.bpm, b.bpm);
-          if (m && m.relation !== "direct" && m.compatible) halfDoubleMatches++;
-        }
-      }
-      const complete = o.length === tracks.length && new Set(o).size === tracks.length;
-      return { off, twins, halfDoubleMatches, complete };
-    }
-
-    function scoreOrder(tracks, o) {
-      const n = o.length;
-      if (n < 2) return { score: 100, avgCost: 0 };
-      const E = energyRank(tracks);
-      let total = 0;
-      for (let i = 0; i < n; i++) {
-        const t = tracks[o[i]];
-        let c = 1.5 * Math.abs(E[o[i]] - target(i / (n - 1)));
-        if (i) {
-          const p = tracks[o[i - 1]];
-          c += keyCost(p.cam, t.cam);
-          if (p.bpm && t.bpm) {
-            const m = analyzeBpmPair(p.bpm, t.bpm);
-            if (m) {
-              c += 0.15 * Math.max(0, m.gap - 2);
-              if (m.relation !== "direct") c += 0.25;
-            }
-          }
-          if (baseTitle(p) === baseTitle(t)) c += 1.5;
-          else if (mainArtist(p) === mainArtist(t)) c += 0.5;
-        }
-        total += c;
-      }
-      const avgCost = total / n;
-      const score = Math.round(clamp(100 * Math.exp(-avgCost / 2.2), 0, 100));
-      return { score, avgCost: Math.round(avgCost * 100) / 100 };
-    }
-
-    function estimateMixedDurationMs(tracks, o) {
-      const DEFAULT_TRACK_MS = 210000;
-      let rawMs = 0;
-      let savedMs = 0;
-      for (let i = 0; i < o.length; i++) {
-        const cur = tracks[o[i]];
-        const dur = cur.durationMs > 0 ? cur.durationMs : DEFAULT_TRACK_MS;
-        rawMs += dur;
-        if (i > 0) {
-          const prev = tracks[o[i - 1]];
-          const kCost = keyCost(prev.cam, cur.cam);
-          const bpmInfo = prev.bpm && cur.bpm ? analyzeBpmPair(prev.bpm, cur.bpm) : null;
-          let overlapEst = 4500;
-          if (kCost <= 0.4 && (!bpmInfo || bpmInfo.gap <= 6)) overlapEst = 10000;
-          else if (kCost <= 1.0 && (!bpmInfo || bpmInfo.gap <= 14)) overlapEst = 6500;
-          savedMs += Math.min(overlapEst, Math.round(dur * 0.25));
-        }
-      }
-      return { rawMs, mixedMs: Math.max(0, rawMs - savedMs), savedMs };
-    }
-
-    return {
-      camelot,
-      parseCamelot,
-      camStr,
-      keyCost,
-      offWheel,
-      energyRank,
-      target,
-      order,
-      check,
-      scoreOrder,
-      estimateMixedDurationMs,
-      analyzeBpmPair,
-    };
-  })();
 
   function fmtSetDuration(ms) {
     const mins = Math.max(1, Math.round(ms / 60000));
@@ -2558,4 +2563,5 @@
   };
 
   log(`ready v${VERSION} · engine: ${engineLabel()} · Ctrl+Alt+M to toggle`);
+  })();
 })();

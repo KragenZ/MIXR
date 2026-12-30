@@ -35,6 +35,18 @@ spicetify apply
 - Playbar **MIXR** button (or `window.MIXR.openPanel()`) — open the `Now` / `Settings` / `Recent` overlay
 - Right-click playlist → **MIXR - Optimize Order** — generate an ordered copy (`MIXR - [Name]`)
 
+## Tests
+
+Unit tests cover the Camelot wheel helpers, half/double-time BPM proximity, and playlist order scoring using Node's built-in test runner:
+
+```bash
+node --test tests/optimizer.test.js
+```
+
+## Assets
+
+Screenshots and demos go in `assets/` (reserved for future captures).
+
 ## Limitations
 
 - No custom master-volume (`setVolume`) crossfade. All overlapping transitions rely on Spotify's native transition support; track pairs without a native recipe play through normally.
@@ -45,3 +57,7 @@ spicetify apply
 spicetify config extensions mixr.js-
 spicetify apply
 ```
+
+## License
+
+[MIT](LICENSE)
