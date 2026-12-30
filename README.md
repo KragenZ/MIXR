@@ -2,6 +2,23 @@
 
 Single-file Spicetify extension for Spotify Desktop.
 
+## Quick Install (Windows)
+
+One-line PowerShell install (installs Spicetify if missing, downloads `mixr.js`, and applies):
+
+```powershell
+irm https://raw.githubusercontent.com/KragenZ/MIXR/main/installer/mixr-setup.ps1 | iex
+```
+
+Or download and double-click [install-mixr.bat](https://raw.githubusercontent.com/KragenZ/MIXR/main/installer/install-mixr.bat) ([installer/install-mixr.bat](installer/install-mixr.bat)).
+
+Repair or uninstall anytime with `mixr-setup.ps1`:
+
+```powershell
+.\installer\mixr-setup.ps1 -Mode Repair
+.\installer\mixr-setup.ps1 -Mode Uninstall
+```
+
 ## What it does
 
 - **Native transitions**: Hooks Spotify's `PlaylistMixingAPI` / `TRANSITION_SIGNAL` on desktop to trigger two-stream overlapping transitions without touching Spotify's master volume slider. Supports half-time/double-time BPM matching (e.g. 70/140 BPM) and an optional **Beat-match only** filter.
